@@ -1431,8 +1431,9 @@ jobs:
 
       - name: Install the NDK version the engine needs
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "ndk;29.0.13846066"
+          SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort | tail -n 1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "ndk;29.0.13846066"
 
       - name: Build Virtual Space APK
         working-directory: src
