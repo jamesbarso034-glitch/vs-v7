@@ -1,0 +1,1449 @@
+name: Build Virtual Space (NewBlackbox engine)
+
+# One file does everything: it downloads the NewBlackbox engine, adds the
+# Virtual Space app module (written below), and builds an installable APK.
+# The log viewer reads the engine's own log tags.
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Download NewBlackbox engine
+        run: git clone --depth 1 https://github.com/ALEX5402/NewBlackbox src
+
+      - name: Add the Virtual Space app module
+        working-directory: src
+        run: |
+          mkdir -p $(dirname vspace/build.gradle)
+          cat > vspace/build.gradle <<'VSEOF'
+          plugins {
+              alias(libs.plugins.android.application)
+          }
+
+          android {
+              namespace 'com.example.virtualspace'
+              compileSdk rootProject.ext.compileSdkVersion
+              ndkVersion = "29.0.13846066"
+
+              defaultConfig {
+                  applicationId "com.example.virtualspace"
+                  minSdk rootProject.ext.minSdk
+                  targetSdk rootProject.ext.targetSdkVersion
+                  versionCode Integer.parseInt(System.getenv("GITHUB_RUN_NUMBER") ?: "1")
+                  versionName "1.7"
+              }
+              signingConfigs {
+                  vspace {
+                      storeFile file('vspace-key.jks')
+                      storePassword 'virtualspace'
+                      keyAlias 'vspace'
+                      keyPassword 'virtualspace'
+                  }
+              }
+              buildTypes {
+                  debug {
+                      signingConfig signingConfigs.vspace
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_21
+                  targetCompatibility JavaVersion.VERSION_21
+              }
+              packaging {
+                  jniLibs {
+                      useLegacyPackaging true
+                  }
+              }
+          }
+
+          dependencies {
+              implementation project(':Bcore')
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/AndroidManifest.xml)
+          cat > vspace/src/main/AndroidManifest.xml <<'VSEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:tools="http://schemas.android.com/tools">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES"
+                  tools:ignore="QueryAllPackagesPermission" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+                  tools:ignore="ScopedStorage" />
+
+              <application
+                  android:name=".VApp"
+                  android:label="Virtual Space"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="false"
+                  android:extractNativeLibs="true"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  tools:targetApi="n">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/AppVersion.java)
+          cat > vspace/src/main/java/com/example/virtualspace/AppVersion.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          /** Shown at the top right of the home screen. The build number is stamped in by the workflow. */
+          final class AppVersion {
+              static final String NAME = "1.7";
+              static final String BUILD = "dev";
+              static String label() { return BUILD.equals("dev") ? "v" + NAME : "v" + NAME + " #" + BUILD; }
+              private AppVersion() {}
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/BlackBoxEngine.java)
+          cat > vspace/src/main/java/com/example/virtualspace/BlackBoxEngine.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import android.content.Context;
+          import android.content.pm.ApplicationInfo;
+          import java.util.ArrayList;
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+          import java.util.List;
+          import java.io.File;
+          import top.niunaijun.blackbox.BlackBoxCore;
+          import top.niunaijun.blackbox.core.env.BEnvironment;
+          import top.niunaijun.blackbox.entity.pm.InstallResult;
+
+          /** Real engine: clones apps into NewBlackbox's shared virtual space (user 0). */
+          public class BlackBoxEngine implements VirtualEngine {
+              private static final int USER = 0; // one shared space for every app
+
+              public String install(Context c, String pkg) {
+                  try {
+                      InstallResult r = BlackBoxCore.get().installPackageAsUser(pkg, USER);
+                      if (r != null && r.success) return null;
+                      return (r != null && r.msg != null) ? r.msg : "install failed";
+                  } catch (Throwable t) { return String.valueOf(t); }
+              }
+
+              public boolean launch(Context c, String pkg) {
+                  try { return BlackBoxCore.get().launchApk(pkg, USER); }
+                  catch (Throwable t) { return false; }
+              }
+
+              public void uninstall(Context c, String pkg) {
+                  try { BlackBoxCore.get().uninstallPackageAsUser(pkg, USER); } catch (Throwable ignored) {}
+              }
+
+              public void stop(Context c, String pkg) {
+                  try { BlackBoxCore.get().stopPackage(pkg, USER); } catch (Throwable ignored) {}
+              }
+
+              public void clearData(Context c, String pkg) {
+                  try { BlackBoxCore.get().clearPackage(pkg, USER); } catch (Throwable ignored) {}
+              }
+
+              public List<String> list(Context c) {
+                  try {
+                      List<ApplicationInfo> apps = BlackBoxCore.get().getInstalledApplications(0, USER);
+                      if (apps == null) return null;
+                      List<String> out = new ArrayList<String>();
+                      for (ApplicationInfo ai : apps) out.add(ai.packageName);
+                      return out;
+                  } catch (Throwable t) { return null; }
+              }
+
+              public boolean gmsSupported(Context c) {
+                  try { return BlackBoxCore.get().isSupportGms(); } catch (Throwable t) { return false; }
+              }
+
+              public boolean gmsInstalled(Context c) {
+                  try { return BlackBoxCore.get().isInstallGms(USER); } catch (Throwable t) { return false; }
+              }
+
+              public String installGms(Context c) {
+                  try {
+                      InstallResult r = BlackBoxCore.get().installGms(USER);
+                      if (r != null && r.success) return null;
+                      return (r != null && r.msg != null) ? r.msg : "install failed";
+                  } catch (Throwable t) { return String.valueOf(t); }
+              }
+
+              public void removeGms(Context c) {
+                  try { BlackBoxCore.get().uninstallGms(USER); } catch (Throwable ignored) {}
+              }
+
+              public Map<String, File> dataDirs(Context c, String pkg) {
+                  Map<String, File> m = new LinkedHashMap<String, File>();
+                  try {
+                      m.put("data", BEnvironment.getDataDir(pkg, USER));
+                      m.put("data_de", BEnvironment.getDeDataDir(pkg, USER));
+                      m.put("ext_data", BEnvironment.getExternalDataDir(pkg, USER));
+                  } catch (Throwable ignored) {}
+                  return m;
+              }
+
+              public boolean isRunning(Context c, String pkg) {
+                  try { return BlackBoxCore.isRunningApplication(pkg, USER); } catch (Throwable t) { return false; }
+              }
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/EngineLog.java)
+          cat > vspace/src/main/java/com/example/virtualspace/EngineLog.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import java.io.BufferedReader;
+          import java.io.IOException;
+          import java.io.InputStreamReader;
+          import java.util.ArrayDeque;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Set;
+          import java.util.regex.Matcher;
+          import java.util.regex.Pattern;
+
+          /** Reads this app's own logcat and keeps only lines written by the engine (not by the apps inside it). */
+          public class EngineLog {
+              public static class Entry {
+                  public final char level;
+                  public final String text;
+                  public Entry(char level, String text) { this.level = level; this.text = text; }
+              }
+
+              private static final String[] EXTRA = { "BlackBox", "BlackBoxCore", "VApp" };
+              // date  time  pid tid level tag : message   (logcat -v threadtime)
+              private static final Pattern LINE = Pattern.compile(
+                  "^(\\d\\d-\\d\\d)\\s+(\\d\\d:\\d\\d:\\d\\d)\\.\\d+\\s+\\d+\\s+\\d+\\s+([VDIWEF])\\s+(.+?)\\s*:\\s?(.*)$");
+
+              public static Set<String> tagSet() {
+                  Set<String> s = new HashSet<String>(Arrays.asList(EngineTags.TAGS));
+                  s.addAll(Arrays.asList(EXTRA));
+                  return s;
+              }
+
+              /** Returns an entry if the line was written by the engine, otherwise null. */
+              public static Entry parse(String line, Set<String> tags) {
+                  Matcher m = LINE.matcher(line);
+                  if (!m.matches()) return null;
+                  String tag = m.group(4).trim();
+                  if (!tags.contains(tag)) return null;
+                  return new Entry(m.group(3).charAt(0), m.group(2) + " " + m.group(3) + " " + tag + ": " + m.group(5));
+              }
+
+              public static List<Entry> read(int max) throws IOException {
+                  Set<String> tags = tagSet();
+                  List<String> cmd = new ArrayList<String>(Arrays.asList("logcat", "-d", "-v", "threadtime", "-t", "20000"));
+                  for (String t : tags) cmd.add(t + ":V");
+                  cmd.add("*:S"); // let logcat itself drop everything else
+                  Process p = Runtime.getRuntime().exec(cmd.toArray(new String[0]));
+                  ArrayDeque<Entry> keep = new ArrayDeque<Entry>();
+                  try {
+                      BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()));
+                      String line;
+                      while ((line = r.readLine()) != null) {
+                          Entry e = parse(line, tags);
+                          if (e == null) continue;
+                          keep.addLast(e);
+                          if (keep.size() > max) keep.removeFirst();
+                      }
+                  } finally {
+                      p.destroy();
+                  }
+                  return new ArrayList<Entry>(keep);
+              }
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/EngineTags.java)
+          cat > vspace/src/main/java/com/example/virtualspace/EngineTags.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          /** Placeholder. The build replaces this file with the engine's real log tags. */
+          final class EngineTags {
+              static final String[] TAGS = {};
+              private EngineTags() {}
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/MainActivity.java)
+          cat > vspace/src/main/java/com/example/virtualspace/MainActivity.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.app.Dialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.content.DialogInterface;
+          import android.content.Intent;
+          import android.content.pm.ApplicationInfo;
+          import android.content.pm.PackageManager;
+          import android.content.pm.Signature;
+          import java.security.MessageDigest;
+          import android.content.pm.ResolveInfo;
+          import android.graphics.Color;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.text.Editable;
+          import android.text.SpannableStringBuilder;
+          import android.text.Spanned;
+          import android.text.style.ForegroundColorSpan;
+          import android.text.TextUtils;
+          import android.text.TextWatcher;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.*;
+          import java.io.File;
+          import java.text.DateFormat;
+          import java.util.*;
+          import java.util.concurrent.atomic.AtomicBoolean;
+          import top.niunaijun.blackbox.BlackBoxCore;
+
+          /** A tiny "phone": wallpaper, clock, app grid, dock. Apps open full-screen through the engine. */
+          public class MainActivity extends Activity {
+              private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+              private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+              private final VirtualEngine engine = new BlackBoxEngine();
+              private SpaceStore store;
+              private boolean picking = false;
+              private final AtomicBoolean autosaving = new AtomicBoolean(false);
+              private static long lastAutoSave = 0;
+              private final Map<String, Drawable> icons = new HashMap<String, Drawable>();
+
+              static class AppInfo {
+                  final String pkg, label;
+                  AppInfo(String p, String l) { pkg = p; label = l; }
+              }
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  store = new SpaceStore(this);
+                  getWindow().setStatusBarColor(0xFF0F2027);
+                  showHome();
+              }
+
+              @Override protected void onResume() {
+                  super.onResume();
+                  if (!picking) showHome();
+                  autoSave();
+              }
+
+              // ---------- save system ----------
+              private boolean autosaveOn() {
+                  return getSharedPreferences("settings", MODE_PRIVATE).getBoolean("autosave", true);
+              }
+
+              /** Quietly copies the data of apps that are NOT running (a running app may be mid-write). */
+              private void autoSave() {
+                  if (!autosaveOn()) return;
+                  if (System.currentTimeMillis() - lastAutoSave < 90000) return;
+                  if (!autosaving.compareAndSet(false, true)) return;
+                  final List<String> pkgs = spaceApps(true);
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try {
+                              for (String p : pkgs) {
+                                  if (!engine.isRunning(MainActivity.this, p)) SaveStore.backup(MainActivity.this, engine, p);
+                              }
+                              lastAutoSave = System.currentTimeMillis();
+                          } catch (Throwable ignored) {
+                          } finally { autosaving.set(false); }
+                      }
+                  }).start();
+              }
+
+              /** Runs slow work off the main thread behind a "please wait" box. */
+              private void withProgress(String title, final Runnable work, final Runnable after) {
+                  final AlertDialog wait = new AlertDialog.Builder(this).setTitle(title)
+                      .setMessage("Please wait. Don't close the app.").setCancelable(false).show();
+                  new Thread(new Runnable() {
+                      public void run() {
+                          try { work.run(); } catch (Throwable ignored) {}
+                          runOnUiThread(new Runnable() {
+                              public void run() { wait.dismiss(); if (after != null) after.run(); }
+                          });
+                      }
+                  }).start();
+              }
+
+              private void stopAndWait(String pkg) {
+                  engine.stop(this, pkg);
+                  try { Thread.sleep(800); } catch (InterruptedException ignored) {}
+              }
+
+              private String mb(long bytes) {
+                  return bytes < 1024 * 1024 ? (bytes / 1024) + " KB" : String.format(Locale.US, "%.1f MB", bytes / 1048576.0);
+              }
+
+              @Override public void onBackPressed() {
+                  if (picking) showHome(); else super.onBackPressed();
+              }
+
+              // ---------- helpers ----------
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density + 0.5f); }
+
+              private GradientDrawable round(int color, int radiusDp) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radiusDp));
+                  return g;
+              }
+
+              private GradientDrawable wallpaper() {
+                  return new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                      new int[] { 0xFF0F2027, 0xFF203A43, 0xFF2C5364 });
+              }
+
+              private boolean filesGranted() {
+                  try { return BlackBoxCore.get().hasAllFilesAccess(); } catch (Throwable t) { return true; }
+              }
+
+              private AppInfo info(String pkg) {
+                  try {
+                      PackageManager pm = getPackageManager();
+                      ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                      return new AppInfo(pkg, pm.getApplicationLabel(ai).toString());
+                  } catch (PackageManager.NameNotFoundException e) { return new AppInfo(pkg, pkg); }
+              }
+
+              private Drawable icon(String pkg) {
+                  Drawable d = icons.get(pkg);
+                  if (d == null) {
+                      try { d = getPackageManager().getApplicationIcon(pkg); } catch (Exception e) { return null; }
+                      icons.put(pkg, d);
+                  }
+                  return d;
+              }
+
+              /** What is really inside the space: ask the engine; fall back to our own list. */
+              private List<String> spaceApps(boolean launchableOnly) {
+                  List<String> fromEngine = engine.list(this);
+                  List<String> l = fromEngine != null ? fromEngine : store.all();
+                  PackageManager pm = getPackageManager();
+                  List<String> out = new ArrayList<String>();
+                  for (String p : l) {
+                      if (p.equals(getPackageName())) continue;
+                      if (launchableOnly && pm.getLaunchIntentForPackage(p) == null) continue; // hides background services
+                      out.add(p);
+                  }
+                  Collections.sort(out);
+                  return out;
+              }
+
+              // ---------- home screen ----------
+              private void showHome() {
+                  picking = false;
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackground(wallpaper());
+
+                  // clock "widget"
+                  LinearLayout clockBox = new LinearLayout(this);
+                  clockBox.setOrientation(LinearLayout.VERTICAL);
+                  clockBox.setPadding(dp(24), dp(20), dp(24), dp(8));
+                  TextClock time = new TextClock(this);
+                  time.setFormat12Hour("h:mm");
+                  time.setFormat24Hour("HH:mm");
+                  time.setTextSize(48);
+                  time.setTextColor(Color.WHITE);
+                  time.setTypeface(Typeface.create("sans-serif-light", Typeface.NORMAL));
+                  TextClock date = new TextClock(this);
+                  date.setFormat12Hour("EEEE, MMMM d");
+                  date.setFormat24Hour("EEEE, MMMM d");
+                  date.setTextSize(15);
+                  date.setTextColor(0xCCFFFFFF);
+                  clockBox.addView(time);
+                  clockBox.addView(date);
+                  FrameLayout top = new FrameLayout(this);
+                  top.addView(clockBox, new FrameLayout.LayoutParams(MATCH, WRAP));
+                  TextView logBtn = new TextView(this);
+                  logBtn.setText("\uD83D\uDCDC");   // scroll icon
+                  logBtn.setTextSize(16);
+                  logBtn.setGravity(Gravity.CENTER);
+                  logBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+                  logBtn.setBackground(round(0x33FFFFFF, 16));
+                  logBtn.setOnClickListener(new View.OnClickListener() {
+                      public void onClick(View v) { new LogPanel().show(); }
+                  });
+                  LinearLayout corner = new LinearLayout(this);
+                  corner.setOrientation(LinearLayout.VERTICAL);
+                  corner.setGravity(Gravity.END);
+                  corner.addView(logBtn);
+                  TextView ver = new TextView(this);
+                  ver.setText(AppVersion.label());
+                  ver.setTextSize(9);
+                  ver.setTextColor(0x99FFFFFF);
+                  ver.setGravity(Gravity.END);
+                  ver.setPadding(0, dp(3), dp(2), 0);
+                  corner.addView(ver);
+                  FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END);
+                  blp.setMargins(0, dp(14), dp(16), 0);
+                  top.addView(corner, blp);
+                  root.addView(top, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                  // app grid
+                  final List<AppInfo> items = new ArrayList<AppInfo>();
+                  for (String p : spaceApps(true)) items.add(info(p));
+
+                  if (items.isEmpty()) {
+                      TextView e = new TextView(this);
+                      e.setText("Your virtual phone is empty.\nTap \"+ Add\" to put an app inside it.");
+                      e.setTextColor(0xCCFFFFFF);
+                      e.setTextSize(15);
+                      e.setGravity(Gravity.CENTER);
+                      root.addView(e, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+                  } else {
+                      GridView grid = new GridView(this);
+                      grid.setNumColumns(4);
+                      grid.setVerticalSpacing(dp(12));
+                      grid.setPadding(dp(8), dp(8), dp(8), dp(8));
+                      grid.setClipToPadding(false);
+                      grid.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+                      grid.setAdapter(new GridAdapter(items));
+                      root.addView(grid, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+                  }
+
+                  // dock
+                  LinearLayout dock = new LinearLayout(this);
+                  dock.setOrientation(LinearLayout.HORIZONTAL);
+                  dock.setGravity(Gravity.CENTER);
+                  dock.setBackground(round(0x33FFFFFF, 28));
+                  dock.setPadding(dp(8), dp(10), dp(8), dp(10));
+                  if (Build.VERSION.SDK_INT >= 30 && !filesGranted()) {
+                      dock.addView(dockButton("Allow files", new View.OnClickListener() {
+                          public void onClick(View v) {
+                              try { BlackBoxCore.get().requestAllFilesAccess(MainActivity.this); } catch (Throwable ignored) {}
+                          }
+                      }));
+                  }
+                  dock.addView(dockButton("+ Add", new View.OnClickListener() {
+                      public void onClick(View v) { showPicker(); }
+                  }));
+                  dock.addView(dockButton("Google", new View.OnClickListener() {
+                      public void onClick(View v) { showGoogle(); }
+                  }));
+                  dock.addView(dockButton("Info", new View.OnClickListener() {
+                      public void onClick(View v) { showInfo(); }
+                  }));
+                  LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  dlp.setMargins(dp(16), dp(8), dp(16), dp(16));
+                  root.addView(dock, dlp);
+
+                  setContentView(root);
+              }
+
+              private TextView dockButton(String text, View.OnClickListener l) {
+                  TextView t = new TextView(this);
+                  t.setText(text);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(14);
+                  t.setTypeface(null, Typeface.BOLD);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(dp(8), dp(12), dp(8), dp(12));
+                  t.setBackground(round(0x44FFFFFF, 22));
+                  t.setOnClickListener(l);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+                  lp.setMargins(dp(4), 0, dp(4), 0);
+                  t.setLayoutParams(lp);
+                  return t;
+              }
+
+              private class GridAdapter extends BaseAdapter {
+                  private final List<AppInfo> items;
+                  GridAdapter(List<AppInfo> items) { this.items = items; }
+                  public int getCount() { return items.size(); }
+                  public Object getItem(int i) { return items.get(i); }
+                  public long getItemId(int i) { return i; }
+
+                  public View getView(int pos, View convert, ViewGroup parent) {
+                      final AppInfo a = items.get(pos);
+                      LinearLayout cell = new LinearLayout(MainActivity.this);
+                      cell.setOrientation(LinearLayout.VERTICAL);
+                      cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                      cell.setPadding(dp(2), dp(4), dp(2), dp(4));
+
+                      FrameLayout tile = new FrameLayout(MainActivity.this);
+                      tile.setBackground(round(0x33FFFFFF, 16));
+                      ImageView iv = new ImageView(MainActivity.this);
+                      iv.setImageDrawable(icon(a.pkg));
+                      FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER);
+                      tile.addView(iv, ilp);
+                      cell.addView(tile, new LinearLayout.LayoutParams(dp(60), dp(60)));
+
+                      TextView label = new TextView(MainActivity.this);
+                      label.setText(a.label);
+                      label.setTextColor(Color.WHITE);
+                      label.setTextSize(12);
+                      label.setGravity(Gravity.CENTER);
+                      label.setSingleLine(true);
+                      label.setEllipsize(TextUtils.TruncateAt.END);
+                      label.setShadowLayer(3, 0, 1, Color.BLACK);
+                      label.setPadding(0, dp(4), 0, 0);
+                      cell.addView(label, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                      cell.setOnClickListener(new View.OnClickListener() {
+                          public void onClick(View v) { open(a); }
+                      });
+                      cell.setOnLongClickListener(new View.OnLongClickListener() {
+                          public boolean onLongClick(View v) { appMenu(a); return true; }
+                      });
+                      return cell;
+                  }
+              }
+
+              private void open(AppInfo a) {
+                  if (!engine.launch(this, a.pkg))
+                      Toast.makeText(this, "Could not open " + a.label + ". Try \"Allow files\" or \"Info\".", Toast.LENGTH_LONG).show();
+              }
+
+              private void appMenu(final AppInfo a) {
+                  new AlertDialog.Builder(this)
+                      .setTitle(a.label)
+                      .setItems(new String[] { "Open", "Stop app", "Save data now", "Clear app data", "Remove from space" },
+                          new DialogInterface.OnClickListener() {
+                              public void onClick(DialogInterface d, int which) {
+                                  if (which == 0) open(a);
+                                  else if (which == 1) engine.stop(MainActivity.this, a.pkg);
+                                  else if (which == 2) saveNow(a);
+                                  else if (which == 3) engine.clearData(MainActivity.this, a.pkg);
+                                  else if (which == 4) confirmRemove(a);
+                              }
+                          })
+                      .show();
+              }
+
+              private void saveNow(final AppInfo a) {
+                  final SaveStore.Stats[] out = new SaveStore.Stats[1];
+                  withProgress("Saving " + a.label, new Runnable() {
+                      public void run() { stopAndWait(a.pkg); out[0] = SaveStore.backup(MainActivity.this, engine, a.pkg); }
+                  }, new Runnable() {
+                      public void run() {
+                          SaveStore.Stats st = out[0];
+                          String msg = st == null ? "Save failed"
+                              : st.rootMissing ? "No writable storage. Tap Allow files first."
+                              : st.failed > 0 ? "Saved with " + st.failed + " problem(s)"
+                              : "Saved (" + st.files + " files changed, " + mb(st.bytes) + ")";
+                          Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                      }
+                  });
+              }
+
+              private void confirmRemove(final AppInfo a) {
+                  new AlertDialog.Builder(this)
+                      .setTitle("Remove " + a.label + "?")
+                      .setMessage("Its data is saved to storage first, and comes back if you add the app again, "
+                          + "even a different version.\n\nChoose \"Delete data too\" to erase the saved data for good.")
+                      .setPositiveButton("Remove, keep data", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) { doRemove(a, false); }
+                      })
+                      .setNeutralButton("Delete data too", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) { doRemove(a, true); }
+                      })
+                      .setNegativeButton("Cancel", null)
+                      .show();
+              }
+
+              private void doRemove(final AppInfo a, final boolean deleteData) {
+                  final boolean[] aborted = new boolean[1];
+                  withProgress("Removing " + a.label, new Runnable() {
+                      public void run() {
+                          stopAndWait(a.pkg);
+                          if (!deleteData) {
+                              SaveStore.Stats st = SaveStore.backup(MainActivity.this, engine, a.pkg);
+                              if (!st.ok()) { aborted[0] = true; return; } // never remove if the save failed
+                          }
+                          engine.uninstall(MainActivity.this, a.pkg);
+                          if (deleteData) SaveStore.delete(MainActivity.this, a.pkg);
+                          store.remove(a.pkg);
+                      }
+                  }, new Runnable() {
+                      public void run() {
+                          if (aborted[0]) {
+                              Toast.makeText(MainActivity.this,
+                                  "Could not save the data, so " + a.label + " was NOT removed. Tap Allow files and try again.",
+                                  Toast.LENGTH_LONG).show();
+                          } else {
+                              Toast.makeText(MainActivity.this,
+                                  a.label + (deleteData ? " removed, saved data deleted" : " removed, data kept"),
+                                  Toast.LENGTH_SHORT).show();
+                          }
+                          showHome();
+                      }
+                  });
+              }
+
+              /** Adds an app to the space and restores its saved data if there is any. */
+              private void addToSpace(final AppInfo a) {
+                  String err = engine.install(this, a.pkg);
+                  if (err != null) {
+                      Toast.makeText(this, "Could not add " + a.label + ": " + err, Toast.LENGTH_LONG).show();
+                      showHome();
+                      return;
+                  }
+                  store.add(a.pkg);
+                  if (SaveStore.hasSave(this, a.pkg)) {
+                      final SaveStore.Stats[] out = new SaveStore.Stats[1];
+                      withProgress("Restoring " + a.label, new Runnable() {
+                          public void run() { out[0] = SaveStore.restore(MainActivity.this, engine, a.pkg); }
+                      }, new Runnable() {
+                          public void run() {
+                              SaveStore.Stats st = out[0];
+                              String m = (st != null && st.ok())
+                                  ? a.label + " added. Saved data restored."
+                                  : a.label + " added, but restoring had problems. Try Allow files.";
+                              Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show();
+                              showHome();
+                          }
+                      });
+                  } else {
+                      Toast.makeText(this, a.label + " added", Toast.LENGTH_SHORT).show();
+                      showHome();
+                  }
+              }
+
+              /** The Chrome build installed on the phone, if any and not already in the space. */
+              private String chromeToAdd() {
+                  String[] names = { "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary" };
+                  List<String> inSpace = spaceApps(false);
+                  for (String n : names) {
+                      try {
+                          getPackageManager().getApplicationInfo(n, 0);
+                          return inSpace.contains(n) ? null : n;
+                      } catch (PackageManager.NameNotFoundException ignored) {}
+                  }
+                  return null;
+              }
+
+              private void showGoogle() {
+                  if (!engine.gmsSupported(this)) {
+                      new AlertDialog.Builder(this).setTitle("Google services")
+                          .setMessage("This phone doesn't have Google Play services, so there is nothing to copy into the virtual space.")
+                          .setPositiveButton("OK", null).show();
+                      return;
+                  }
+                  final boolean installed = engine.gmsInstalled(this);
+                  String msg = installed
+                      ? "Google services are inside the virtual space."
+                      : "This copies your phone's Google Play services, Play Store and related apps into the virtual space. It uses extra storage and may take a minute.";
+                  msg += "\n\nImportant: real Google sign-in is NOT supported by this engine. It answers apps with "
+                      + "fake placeholder accounts, so a \"Sign in with Google\" button may do nothing, or the app may "
+                      + "act signed in without a real account. Cloud saves, Play Games and Drive sync will not work.\n\n"
+                      + "Apps that use their own login (email, guest, Facebook and so on) are not affected. "
+                      + "If you ever try a real login here, use a spare account, never your main one.\n\n"
+                      + "\"Add Chrome\" (if shown) copies your phone's Chrome into the space like any other app. "
+                      + "It may be slow or fail to start, since Chrome is a large, complex app.";
+                  AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("Google services").setMessage(msg)
+                      .setNegativeButton("Close", null);
+                  if (installed) {
+                      b.setPositiveButton("Remove Google services", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) { engine.removeGms(MainActivity.this); showHome(); }
+                      });
+                  } else {
+                      b.setPositiveButton("Install", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) { installGoogle(); }
+                      });
+                  }
+                  final String chrome = chromeToAdd();
+                  if (chrome != null) {
+                      b.setNeutralButton("Add Chrome", new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) { addToSpace(info(chrome)); }
+                      });
+                  }
+                  b.show();
+              }
+
+              private void installGoogle() {
+                  final AlertDialog wait = new AlertDialog.Builder(this)
+                      .setTitle("Installing Google services")
+                      .setMessage("Please wait, this can take a minute. Don't close the app.")
+                      .setCancelable(false).show();
+                  new Thread(new Runnable() {
+                      public void run() {
+                          final String err = engine.installGms(MainActivity.this);
+                          runOnUiThread(new Runnable() {
+                              public void run() {
+                                  wait.dismiss();
+                                  Toast.makeText(MainActivity.this,
+                                      err == null ? "Google services installed" : "Install failed: " + err,
+                                      Toast.LENGTH_LONG).show();
+                                  showHome();
+                              }
+                          });
+                      }
+                  }).start();
+              }
+
+              /** Short fingerprint of the key this app is signed with. Same value = updates install over it. */
+              private String keyId() {
+                  try {
+                      Signature[] sigs = getPackageManager()
+                          .getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES).signatures;
+                      byte[] h = MessageDigest.getInstance("SHA-256").digest(sigs[0].toByteArray());
+                      StringBuilder sb = new StringBuilder();
+                      for (int i = 0; i < 6; i++) sb.append(String.format("%02X", h[i])).append(i < 5 ? ":" : "");
+                      return sb.toString();
+                  } catch (Throwable t) { return "unknown"; }
+              }
+
+              private void showInfo() {
+                  List<String> fromEngine = engine.list(this);
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("Virtual Space ").append(AppVersion.label()).append("\n");
+                  sb.append("Signing key: ").append(keyId()).append("\n");
+                  sb.append("Engine: NewBlackbox\n");
+                  sb.append("Android: ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+                  sb.append("All-files access: ").append(filesGranted() ? "yes" : "NO (tap Allow files)").append("\n\n");
+                  if (fromEngine == null) {
+                      sb.append("The engine did not answer, so the list below is only this app's own memory.\n\n");
+                  }
+                  final List<String> l = spaceApps(false);
+                  sb.append("Apps and services inside the virtual space: ").append(l.size()).append("\n");
+                  for (String p : l) sb.append("\u2022 ").append(p).append("\n");
+                  sb.append("\nThese apps are NOT installed on the phone itself, so a system app list only shows ")
+                    .append("this app. Opened apps run in this app's own processes.\n\n");
+                  final String base = sb.toString();
+
+                  final boolean auto = autosaveOn();
+                  final AlertDialog dlg = new AlertDialog.Builder(this).setTitle("Virtual space info")
+                      .setMessage(base + "Saved data: calculating...")
+                      .setPositiveButton("OK", null)
+                      .setNeutralButton("Auto-save: " + (auto ? "ON" : "OFF"), new DialogInterface.OnClickListener() {
+                          public void onClick(DialogInterface d, int w) {
+                              getSharedPreferences("settings", MODE_PRIVATE).edit().putBoolean("autosave", !auto).apply();
+                              showInfo();
+                          }
+                      }).show();
+
+                  new Thread(new Runnable() {
+                      public void run() {
+                          final StringBuilder t = new StringBuilder();
+                          File root = SaveStore.root(MainActivity.this);
+                          if (root == null) {
+                              t.append("Saved data: nowhere to write. Tap Allow files.");
+                          } else {
+                              t.append("Saved data folder:\n").append(root.getAbsolutePath()).append("\n");
+                              t.append(SaveStore.persistent(MainActivity.this)
+                                  ? "Kept even if you remove apps or uninstall Virtual Space.\n"
+                                  : "WARNING: this folder is deleted if Virtual Space is uninstalled. Tap Allow files to fix that.\n");
+                              t.append("Auto-save: ").append(auto ? "on" : "off");
+                              if (lastAutoSave > 0) t.append(" (last ").append(DateFormat.getTimeInstance(DateFormat.SHORT).format(new Date(lastAutoSave))).append(")");
+                              t.append("\n");
+                              for (String p : SaveStore.savedPackages(MainActivity.this)) {
+                                  t.append("\u2022 ").append(p).append("  ").append(mb(SaveStore.savedSize(MainActivity.this, p)))
+                                   .append(l.contains(p) ? "" : "  [app removed]").append("\n");
+                              }
+                          }
+                          runOnUiThread(new Runnable() {
+                              public void run() { dlg.setMessage(base + t.toString()); }
+                          });
+                      }
+                  }).start();
+              }
+
+              // ---------- app picker ----------
+              private List<AppInfo> installedApps() {
+                  PackageManager pm = getPackageManager();
+                  Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                  Map<String, AppInfo> map = new HashMap<String, AppInfo>();
+                  for (ResolveInfo r : pm.queryIntentActivities(i, 0)) {
+                      String p = r.activityInfo.packageName;
+                      if (p.equals(getPackageName())) continue;
+                      map.put(p, new AppInfo(p, r.loadLabel(pm).toString()));
+                  }
+                  List<AppInfo> l = new ArrayList<AppInfo>(map.values());
+                  Collections.sort(l, new Comparator<AppInfo>() {
+                      public int compare(AppInfo a, AppInfo b) { return a.label.compareToIgnoreCase(b.label); }
+                  });
+                  return l;
+              }
+
+              private void showPicker() {
+                  picking = true;
+                  final List<AppInfo> all = installedApps();
+                  final List<AppInfo> shown = new ArrayList<AppInfo>(all);
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xFF121C22);
+
+                  TextView title = new TextView(this);
+                  title.setText("Add an app to your virtual phone");
+                  title.setTextColor(Color.WHITE);
+                  title.setTextSize(18);
+                  title.setTypeface(null, Typeface.BOLD);
+                  title.setPadding(dp(20), dp(20), dp(20), dp(8));
+                  root.addView(title);
+
+                  final EditText search = new EditText(this);
+                  search.setHint("Search apps");
+                  search.setHintTextColor(0x88FFFFFF);
+                  search.setTextColor(Color.WHITE);
+                  search.setSingleLine(true);
+                  search.setBackground(round(0x33FFFFFF, 20));
+                  search.setPadding(dp(16), dp(10), dp(16), dp(10));
+                  LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(MATCH, WRAP);
+                  slp.setMargins(dp(16), dp(4), dp(16), dp(8));
+                  root.addView(search, slp);
+
+                  ListView lv = new ListView(this);
+                  lv.setDivider(new android.graphics.drawable.ColorDrawable(0x22FFFFFF));
+                  lv.setDividerHeight(1);
+                  final PickAdapter adapter = new PickAdapter(shown);
+                  lv.setAdapter(adapter);
+                  root.addView(lv, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+
+                  search.addTextChangedListener(new TextWatcher() {
+                      public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void onTextChanged(CharSequence s, int a, int b, int c) {}
+                      public void afterTextChanged(Editable e) {
+                          String q = e.toString().trim().toLowerCase();
+                          shown.clear();
+                          for (AppInfo x : all) if (q.length() == 0 || x.label.toLowerCase().contains(q)) shown.add(x);
+                          adapter.notifyDataSetChanged();
+                      }
+                  });
+                  setContentView(root);
+              }
+
+              private class PickAdapter extends BaseAdapter {
+                  private final List<AppInfo> items;
+                  PickAdapter(List<AppInfo> items) { this.items = items; }
+                  public int getCount() { return items.size(); }
+                  public Object getItem(int i) { return items.get(i); }
+                  public long getItemId(int i) { return i; }
+
+                  public View getView(int pos, View convert, ViewGroup parent) {
+                      final AppInfo a = items.get(pos);
+                      LinearLayout row = new LinearLayout(MainActivity.this);
+                      row.setOrientation(LinearLayout.HORIZONTAL);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.setPadding(dp(20), dp(10), dp(20), dp(10));
+                      ImageView iv = new ImageView(MainActivity.this);
+                      iv.setImageDrawable(icon(a.pkg));
+                      row.addView(iv, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                      TextView name = new TextView(MainActivity.this);
+                      name.setText(a.label);
+                      name.setTextColor(Color.WHITE);
+                      name.setTextSize(16);
+                      name.setPadding(dp(14), 0, 0, 0);
+                      LinearLayout col = new LinearLayout(MainActivity.this);
+                      col.setOrientation(LinearLayout.VERTICAL);
+                      col.addView(name);
+                      if (SaveStore.hasSave(MainActivity.this, a.pkg)) {
+                          TextView note = new TextView(MainActivity.this);
+                          note.setText("Saved data found. It will be restored.");
+                          note.setTextColor(0xFF81C784);
+                          note.setTextSize(11);
+                          note.setPadding(dp(14), 0, 0, 0);
+                          col.addView(note);
+                      }
+                      row.addView(col);
+                      row.setOnClickListener(new View.OnClickListener() {
+                          public void onClick(View v) {
+                              addToSpace(a);
+                          }
+                      });
+                      return row;
+                  }
+              }
+
+              // ---------- engine log panel ----------
+              /** Shows the engine's own log lines only. Apps running inside the space are not included. */
+              private class LogPanel {
+                  private Dialog dialog;
+                  private TextView body;
+                  private ScrollView scroll;
+                  private List<EngineLog.Entry> entries = new ArrayList<EngineLog.Entry>();
+                  private boolean problemsOnly = false;
+
+                  void show() {
+                      LinearLayout box = new LinearLayout(MainActivity.this);
+                      box.setOrientation(LinearLayout.VERTICAL);
+                      box.setBackgroundColor(0xFF10161A);
+                      box.setPadding(dp(12), dp(12), dp(12), dp(8));
+
+                      TextView title = new TextView(MainActivity.this);
+                      title.setText("\uD83D\uDCDC Engine log");
+                      title.setTextColor(Color.WHITE);
+                      title.setTextSize(16);
+                      title.setTypeface(null, Typeface.BOLD);
+                      box.addView(title);
+
+                      TextView sub = new TextView(MainActivity.this);
+                      sub.setText("Messages from the engine only. Not the apps inside it.");
+                      sub.setTextColor(0x99FFFFFF);
+                      sub.setTextSize(11);
+                      sub.setPadding(0, 0, 0, dp(8));
+                      box.addView(sub);
+
+                      scroll = new ScrollView(MainActivity.this);
+                      body = new TextView(MainActivity.this);
+                      body.setTypeface(Typeface.MONOSPACE);
+                      body.setTextSize(10.5f);
+                      body.setTextColor(0xFFCFD8DC);
+                      body.setTextIsSelectable(true);
+                      scroll.addView(body);
+                      box.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1f));
+
+                      LinearLayout bar = new LinearLayout(MainActivity.this);
+                      bar.setOrientation(LinearLayout.HORIZONTAL);
+                      bar.setPadding(0, dp(8), 0, 0);
+                      bar.addView(barButton("Refresh", new View.OnClickListener() {
+                          public void onClick(View v) { load(); }
+                      }));
+                      final TextView filter = barButton("Problems only", null);
+                      filter.setOnClickListener(new View.OnClickListener() {
+                          public void onClick(View v) {
+                              problemsOnly = !problemsOnly;
+                              ((TextView) v).setText(problemsOnly ? "Show all" : "Problems only");
+                              render();
+                          }
+                      });
+                      bar.addView(filter);
+                      bar.addView(barButton("Copy", new View.OnClickListener() {
+                          public void onClick(View v) {
+                              ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                              cm.setPrimaryClip(ClipData.newPlainText("engine log", plainText()));
+                              Toast.makeText(MainActivity.this, "Log copied", Toast.LENGTH_SHORT).show();
+                          }
+                      }));
+                      bar.addView(barButton("Close", new View.OnClickListener() {
+                          public void onClick(View v) { dialog.dismiss(); }
+                      }));
+                      box.addView(bar, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+                      dialog = new Dialog(MainActivity.this, android.R.style.Theme_Material_NoActionBar);
+                      dialog.setContentView(box);
+                      dialog.show();
+                      load();
+                  }
+
+                  private TextView barButton(String text, View.OnClickListener l) {
+                      TextView t = new TextView(MainActivity.this);
+                      t.setText(text);
+                      t.setTextColor(Color.WHITE);
+                      t.setTextSize(13);
+                      t.setTypeface(null, Typeface.BOLD);
+                      t.setGravity(Gravity.CENTER);
+                      t.setPadding(dp(6), dp(10), dp(6), dp(10));
+                      t.setBackground(round(0x33FFFFFF, 14));
+                      if (l != null) t.setOnClickListener(l);
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, WRAP, 1f);
+                      lp.setMargins(dp(3), 0, dp(3), 0);
+                      t.setLayoutParams(lp);
+                      return t;
+                  }
+
+                  private void load() {
+                      body.setText("Reading engine log...");
+                      new Thread(new Runnable() {
+                          public void run() {
+                              List<EngineLog.Entry> got;
+                              try { got = EngineLog.read(600); }
+                              catch (Throwable t) {
+                                  got = new ArrayList<EngineLog.Entry>();
+                                  got.add(new EngineLog.Entry('E', "Could not read the log: " + t));
+                              }
+                              final List<EngineLog.Entry> result = got;
+                              runOnUiThread(new Runnable() {
+                                  public void run() { entries = result; render(); }
+                              });
+                          }
+                      }).start();
+                  }
+
+                  private boolean shown(EngineLog.Entry e) {
+                      return !problemsOnly || e.level == 'W' || e.level == 'E' || e.level == 'F';
+                  }
+
+                  private String plainText() {
+                      StringBuilder sb = new StringBuilder();
+                      for (EngineLog.Entry e : entries) if (shown(e)) sb.append(e.text).append('\n');
+                      return sb.toString();
+                  }
+
+                  private void render() {
+                      SpannableStringBuilder sb = new SpannableStringBuilder();
+                      int count = 0;
+                      for (EngineLog.Entry e : entries) {
+                          if (!shown(e)) continue;
+                          int start = sb.length();
+                          sb.append(e.text).append('\n');
+                          int color = (e.level == 'E' || e.level == 'F') ? 0xFFFF6E6E
+                                    : e.level == 'W' ? 0xFFFFC857 : 0xFFCFD8DC;
+                          sb.setSpan(new ForegroundColorSpan(color), start, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                          count++;
+                      }
+                      if (count == 0) {
+                          sb.append("No engine log lines to show yet.\nOpen or add an app, then tap Refresh.");
+                      }
+                      body.setText(sb);
+                      scroll.post(new Runnable() {
+                          public void run() { scroll.fullScroll(View.FOCUS_DOWN); }
+                      });
+                  }
+              }
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/SaveStore.java)
+          cat > vspace/src/main/java/com/example/virtualspace/SaveStore.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import android.content.Context;
+          import android.os.Environment;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Set;
+
+          /**
+           * Keeps a copy of every app's data on shared storage (/sdcard/VirtualSpace/saves/<package>/).
+           * It survives removing the app, and even uninstalling Virtual Space itself.
+           * Backups only ADD or UPDATE files; they never delete from the saved copy.
+           */
+          public class SaveStore {
+              public static class Stats {
+                  public int files;
+                  public long bytes;
+                  public int failed;
+                  public boolean rootMissing;
+                  public boolean ok() { return failed == 0 && !rootMissing; }
+              }
+
+              // Not worth saving, and they can break a different version of the app.
+              private static final Set<String> SKIP_TOP =
+                  new HashSet<String>(Arrays.asList("lib", "code_cache", "cache"));
+
+              /** Where saves live, or null if nothing is writable. */
+              public static File root(Context c) {
+                  File pub = new File(Environment.getExternalStorageDirectory(), "VirtualSpace/saves");
+                  if (writable(pub)) return pub;
+                  File priv = c.getExternalFilesDir("saves"); // deleted if Virtual Space is uninstalled
+                  return (priv != null && writable(priv)) ? priv : null;
+              }
+
+              /** True when saves are in shared storage and so survive uninstalling Virtual Space. */
+              public static boolean persistent(Context c) {
+                  File r = root(c);
+                  return r != null && r.getAbsolutePath().startsWith(
+                      new File(Environment.getExternalStorageDirectory(), "VirtualSpace").getAbsolutePath());
+              }
+
+              private static boolean writable(File dir) {
+                  try {
+                      if (!dir.exists() && !dir.mkdirs()) return false;
+                      File t = new File(dir, ".write_test");
+                      boolean ok = t.exists() || t.createNewFile();
+                      t.delete();
+                      return ok;
+                  } catch (Throwable e) { return false; }
+              }
+
+              public static boolean hasSave(Context c, String pkg) {
+                  File r = root(c);
+                  if (r == null) return false;
+                  String[] kids = new File(r, pkg).list();
+                  return kids != null && kids.length > 0;
+              }
+
+              public static List<String> savedPackages(Context c) {
+                  List<String> out = new ArrayList<String>();
+                  File r = root(c);
+                  if (r == null) return out;
+                  File[] kids = r.listFiles();
+                  if (kids == null) return out;
+                  for (File k : kids) if (k.isDirectory() && k.getName().indexOf('.') > 0) out.add(k.getName());
+                  java.util.Collections.sort(out);
+                  return out;
+              }
+
+              public static long sizeOf(File f) {
+                  if (f == null || !f.exists()) return 0;
+                  if (f.isFile()) return f.length();
+                  long n = 0;
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) n += sizeOf(k);
+                  return n;
+              }
+
+              public static long savedSize(Context c, String pkg) {
+                  File r = root(c);
+                  return r == null ? 0 : sizeOf(new File(r, pkg));
+              }
+
+              public static void delete(Context c, String pkg) {
+                  File r = root(c);
+                  if (r != null) deleteTree(new File(r, pkg));
+              }
+
+              private static void deleteTree(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) deleteTree(k);
+                  f.delete();
+              }
+
+              /** Copy the app's current data (inside the space) to saved storage. */
+              public static Stats backup(Context c, VirtualEngine engine, String pkg) {
+                  return backupTo(root(c), c, engine, pkg);
+              }
+
+              static Stats backupTo(File r, Context c, VirtualEngine engine, String pkg) {
+                  Stats st = new Stats();
+                  if (r == null) { st.rootMissing = true; return st; }
+                  File base = new File(r, pkg);
+                  for (Map.Entry<String, File> e : engine.dataDirs(c, pkg).entrySet()) {
+                      File src = e.getValue();
+                      if (src == null || !src.isDirectory()) continue;
+                      String[] kids = src.list();
+                      if (kids == null || kids.length == 0) continue;
+                      copyTree(src, new File(base, e.getKey()), true, st);
+                  }
+                  return st;
+              }
+
+              /** Copy saved data back into the space (after the app was added again). */
+              public static Stats restore(Context c, VirtualEngine engine, String pkg) {
+                  return restoreFrom(root(c), c, engine, pkg);
+              }
+
+              static Stats restoreFrom(File r, Context c, VirtualEngine engine, String pkg) {
+                  Stats st = new Stats();
+                  if (r == null) { st.rootMissing = true; return st; }
+                  File base = new File(r, pkg);
+                  for (Map.Entry<String, File> e : engine.dataDirs(c, pkg).entrySet()) {
+                      File saved = new File(base, e.getKey());
+                      File dst = e.getValue();
+                      if (dst == null || !saved.isDirectory()) continue;
+                      copyTree(saved, dst, true, st);
+                  }
+                  return st;
+              }
+
+              private static void copyTree(File src, File dst, boolean top, Stats st) {
+                  File[] kids = src.listFiles();
+                  if (kids == null) return;
+                  if (!dst.exists() && !dst.mkdirs()) { st.failed++; return; }
+                  for (File k : kids) {
+                      String name = k.getName();
+                      if (top && SKIP_TOP.contains(name)) continue;
+                      try {
+                          if (java.nio.file.Files.isSymbolicLink(k.toPath())) continue;
+                      } catch (Throwable ignored) {}
+                      File d = new File(dst, name);
+                      if (k.isDirectory()) {
+                          copyTree(k, d, false, st);
+                      } else {
+                          copyFile(k, d, st);
+                      }
+                  }
+              }
+
+              private static void copyFile(File src, File dst, Stats st) {
+                  if (dst.exists() && dst.length() == src.length()
+                          && Math.abs(dst.lastModified() - src.lastModified()) < 2000) return; // unchanged
+                  File tmp = new File(dst.getParentFile(), dst.getName() + ".vs_part");
+                  try {
+                      InputStream in = new FileInputStream(src);
+                      try {
+                          OutputStream out = new FileOutputStream(tmp);
+                          try {
+                              byte[] buf = new byte[64 * 1024];
+                              int n;
+                              while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                          } finally { out.close(); }
+                      } finally { in.close(); }
+                      if (dst.exists()) dst.delete();
+                      if (!tmp.renameTo(dst)) throw new java.io.IOException("rename failed");
+                      dst.setLastModified(src.lastModified());
+                      st.files++;
+                      st.bytes += src.length();
+                  } catch (Throwable e) {
+                      tmp.delete();
+                      st.failed++;
+                  }
+              }
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/SpaceStore.java)
+          cat > vspace/src/main/java/com/example/virtualspace/SpaceStore.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import java.util.*;
+
+          /** Remembers which apps were added to the virtual space. */
+          public class SpaceStore {
+              private final SharedPreferences prefs;
+              public SpaceStore(Context c) { prefs = c.getSharedPreferences("space", Context.MODE_PRIVATE); }
+
+              public List<String> all() {
+                  Set<String> s = prefs.getStringSet("apps", new HashSet<String>());
+                  List<String> l = new ArrayList<String>(s);
+                  Collections.sort(l);
+                  return l;
+              }
+              public void add(String pkg) { Set<String> s = new TreeSet<String>(all()); s.add(pkg); save(s); }
+              public void remove(String pkg) { Set<String> s = new TreeSet<String>(all()); s.remove(pkg); save(s); }
+              public void clear() { save(new TreeSet<String>()); }
+              private void save(Set<String> s) { prefs.edit().putStringSet("apps", s).apply(); }
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/VApp.java)
+          cat > vspace/src/main/java/com/example/virtualspace/VApp.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import android.app.Application;
+          import android.content.Context;
+          import android.util.Log;
+          import top.niunaijun.blackbox.BlackBoxCore;
+          import top.niunaijun.blackbox.app.configuration.ClientConfiguration;
+
+          /** Starts the NewBlackbox engine. Mirrors the init order used by NewBlackbox's own demo app. */
+          public class VApp extends Application {
+              private static final String TAG = "VApp";
+
+              @Override protected void attachBaseContext(final Context base) {
+                  super.attachBaseContext(base);
+                  try { BlackBoxCore.get().closeCodeInit(); } catch (Throwable t) { Log.w(TAG, "closeCodeInit: " + t); }
+                  try { BlackBoxCore.get().onBeforeMainApplicationAttach(this, base); } catch (Throwable t) { Log.w(TAG, "before attach: " + t); }
+                  try {
+                      BlackBoxCore.get().doAttachBaseContext(base, new ClientConfiguration() {
+                          @Override public String getHostPackageName() { return base.getPackageName(); }
+                      });
+                  } catch (Throwable t) { Log.e(TAG, "doAttachBaseContext failed", t); }
+                  try { BlackBoxCore.get().onAfterMainApplicationAttach(this, base); } catch (Throwable t) { Log.w(TAG, "after attach: " + t); }
+              }
+
+              @Override public void onCreate() {
+                  super.onCreate();
+                  try { BlackBoxCore.get().doCreate(); } catch (Throwable t) { Log.e(TAG, "doCreate failed", t); }
+              }
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/java/com/example/virtualspace/VirtualEngine.java)
+          cat > vspace/src/main/java/com/example/virtualspace/VirtualEngine.java <<'VSEOF'
+          package com.example.virtualspace;
+
+          import android.content.Context;
+          import java.io.File;
+          import java.util.List;
+          import java.util.Map;
+
+          /** The part that runs apps inside the virtual space. */
+          public interface VirtualEngine {
+              /** Returns null on success, or an error message. */
+              String install(Context c, String pkg);
+              boolean launch(Context c, String pkg);
+              void uninstall(Context c, String pkg);
+              void stop(Context c, String pkg);
+              void clearData(Context c, String pkg);
+              /** Packages that the ENGINE says are inside the space, or null if the engine can't be asked. */
+              List<String> list(Context c);
+              /** Google Play services (Google sign-in) copied into the space. */
+              boolean gmsSupported(Context c);
+              boolean gmsInstalled(Context c);
+              /** Returns null on success, or an error message. Can take a while: call off the main thread. */
+              String installGms(Context c);
+              /** Folders that hold an app's data inside the space (label -> folder), used by the save system. */
+              Map<String, File> dataDirs(Context c, String pkg);
+              boolean isRunning(Context c, String pkg);
+              void removeGms(Context c);
+          }
+          VSEOF
+          mkdir -p $(dirname vspace/src/main/res/mipmap-xxhdpi/ic_launcher.png)
+          echo 'iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAYAAABS3GwHAAAC0UlEQVR42u3bQQ3EMBAEQTMLhoA1vgSG5e06qQF4M/W8tfz8/M79nnd/amfw0mQQPqqSGHxAJSH4YEpC8IGUheCjKInAh1AWguMri8DRlUXg2MoicGRlETiusggcVVkEjqksAkdUGoEDKgvA8ZRF4GhKI3AwZQE4ltIIHEpZAI6kNAIHUhaA4yiNwGEEgFQE4ChKI3AQASABIMUAOIbSCBxCAEgASABIAEgASABIABxrws/7ATAA7wfAALwfAAPwfgAMwPsBMADvB8AAvB8AA/B+AAzA+wEwAO8HwAC8HwAD8H4ADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA6ZIAEAAOIQAkACQAJAAkACQAJAAkACQAJAAkACQAJAD8H8D/AfwfAAAAAAAAAAAAAAAAAAAAAAAAADAA7wfAALwfAAPwfgAMwPsBMADvB8AAvB8AA/B+AAzA+wEwAO8HwAC8HwAD8H4ADMD7AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACQJgSAAHAIASABIAEgASABIBUAQKD0+AEQAA4iAKQoAAiUHj8AAsBhVAYAgdLjB0B5ABAoPX4AlAcAgdLjB0B5ABAoPX4IlB8/AMoDgEDp8UOg/PghUH78ECg/fgiUHz8Eyo8fAuXHD4Hy4wdB+eFDIOMHQYYPggwfBBk+DDJ6IHTB4H8oN6EdNNpHhQAAAABJRU5ErkJggg==' | base64 -d > vspace/src/main/res/mipmap-xxhdpi/ic_launcher.png
+          mkdir -p $(dirname vspace/vspace-key.jks)
+          echo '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' | base64 -d > vspace/vspace-key.jks
+          echo "include ':vspace'" >> settings.gradle
+
+      - name: Collect the engine's log tags for the log viewer
+        working-directory: src
+        run: |
+          cat > /tmp/gen_engine_tags.py <<'PYEOF'
+          import os, re, sys
+          src_root, out_path = sys.argv[1], sys.argv[2]
+          tags = set()
+          java_pats = [
+              re.compile(r'String\s+\w*TAG\w*\s*=\s*"([^"]+)"'),
+              re.compile(r'\b(?:Slog|Log)\.[vdiwe]\(\s*"([^"]+)"'),
+          ]
+          native_pats = [
+              re.compile(r'(?:LOG_TAG|TAG)\s+"([^"]+)"'),
+              re.compile(r'__android_log_print\([^,]+,\s*"([^"]+)"'),
+          ]
+          try:
+              for dp, _, fs in os.walk(src_root):
+                  for f in fs:
+                      pats = java_pats if f.endswith('.java') else native_pats if f.endswith(('.cpp', '.c', '.h', '.hpp')) else None
+                      if not pats:
+                          continue
+                      text = open(os.path.join(dp, f), errors='ignore').read()
+                      for p in pats:
+                          tags.update(p.findall(text))
+              tags = sorted(t for t in tags if t and '"' not in t and '\\' not in t and len(t) < 80)
+              if not tags:
+                  print("no engine tags found; keeping placeholder"); sys.exit(0)
+              body = ",\n        ".join('"%s"' % t for t in tags)
+              open(out_path, 'w').write(
+                  "package com.example.virtualspace;\n\n"
+                  "/** Generated at build time from the engine's source. */\n"
+                  "final class EngineTags {\n"
+                  "    static final String[] TAGS = {\n        " + body + "\n    };\n"
+                  "    private EngineTags() {}\n}\n")
+              print("wrote %d engine log tags" % len(tags))
+          except Exception as e:
+              print("WARNING: could not generate engine tags (%s); keeping placeholder" % e)
+          PYEOF
+          python3 /tmp/gen_engine_tags.py Bcore/src vspace/src/main/java/com/example/virtualspace/EngineTags.java
+
+      - name: Stamp the build number shown in the app
+        working-directory: src
+        run: |
+          sed -i "s/BUILD = \"dev\"/BUILD = \"$GITHUB_RUN_NUMBER\"/" vspace/src/main/java/com/example/virtualspace/AppVersion.java
+          grep BUILD vspace/src/main/java/com/example/virtualspace/AppVersion.java
+
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install the NDK version the engine needs
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "ndk;29.0.13846066"
+
+      - name: Build Virtual Space APK
+        working-directory: src
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :vspace:assembleDebug --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: VirtualSpace-NewBlackbox-apk
+          path: src/vspace/build/outputs/apk/debug/*.apk
